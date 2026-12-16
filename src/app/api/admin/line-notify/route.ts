@@ -10,10 +10,13 @@ import {
 // 後台「LINE 通知」頁：
 // GET  — 前一天提醒的模式／最近一次執行摘要／近三週發送紀錄、本月剩餘額度、可發異動通知的課程、異動通知紀錄
 // POST { action: 'set_mode', mode }                               — 切換提醒模式（off / test / live）
-// POST { action: 'send_notice', noticeId, courseId, message, test?, updateCourse? }
+// POST { action: 'reject_request', requestId, note }               — 退回講師的時間異動申請（課程維持原時間）
+// POST { action: 'approve_request', requestId }                     — 核准申請但不發通知（例如沒有人有 LINE）：只改課程時間
+// POST { action: 'send_notice', noticeId, courseId, message, test?, updateCourse?, requestId? }
 //      — 課程臨時異動通知：推播給該堂課所有仍有效的預先報名者（同一人只發一則）。
 //        test=true 只發給管理員（LINE_REMINDER_ADMIN_USER_IDS）預覽，不留紀錄、不改課程。
 //        updateCourse={ date, time_start, time_end } 會先把課程時間改掉再發，前一天提醒才會用新時間。
+//        requestId：從講師時間異動申請進來的，發送時一併把申請標成核准。
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -53,6 +56,15 @@ async function courseRecipients(supabase: SupabaseClient, courseIds: string[]) {
   return byCourse
 }
 
+async function pendingRequest(supabase: SupabaseClient, id: unknown):
+  Promise<{ request: any } | { error: string; status: number }> {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return { error: '缺少申請 ID', status: 400 }
+  const { data } = await supabase.from('course_change_requests').select('*').eq('id', id).maybeSingle()
+  if (!data) return { error: '找不到這筆申請', status: 404 }
+  if (data.status !== 'pending') return { error: '這筆申請已經不是待審狀態（可能講師已撤回或已審核）', status: 409 }
+  return { request: data }
+}
+
 function noticeText(name: string | null, message: string) {
   return `${name ? `${name} 您好` : '您好'}：\n\n${message.trim()}`
 }
@@ -60,6 +72,11 @@ function noticeText(name: string | null, message: string) {
 export async function GET(req: NextRequest) {
   if (!verifyAdminToken(req.headers.get('x-admin-token'))) return unauthorized()
   const supabase = createServerClient()
+  // 側邊欄角標用：只回待審的講師時間異動申請數量（不查 LINE 額度，輕量）
+  if (req.nextUrl.searchParams.get('pendingCount') === '1') {
+    const { count } = await supabase.from('course_change_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending')
+    return NextResponse.json({ pending: count ?? 0 })
+  }
   const token = process.env.LINE_MESSAGING_CHANNEL_ACCESS_TOKEN
   const today = nowInTaipei().date
   const since = new Date(Date.now() - 21 * 86400000).toISOString().slice(0, 10)
@@ -74,6 +91,12 @@ export async function GET(req: NextRequest) {
         .gte('date', today).order('date').order('time_start').limit(80),
       supabase.from('line_course_notices').select('*').order('created_at', { ascending: false }).limit(30),
     ])
+    // 講師時間異動申請：待審全部列出，已審核的列最近 20 筆
+    const [pendingReqRes, reviewedReqRes] = await Promise.all([
+      supabase.from('course_change_requests').select('*').eq('status', 'pending').order('created_at'),
+      supabase.from('course_change_requests').select('*').in('status', ['approved', 'rejected'])
+        .order('reviewed_at', { ascending: false }).limit(20),
+    ])
     if (coursesRes.error) throw coursesRes.error
 
     // 近三週每個上課日的發送結果
@@ -85,6 +108,12 @@ export async function GET(req: NextRequest) {
     }
 
     const courses = coursesRes.data ?? []
+    // 待審申請的課程如果不在「今天以後」的清單裡（例如原日期已過），也補進來，才能從申請直接發通知
+    const missing = Array.from(new Set((pendingReqRes.data ?? []).map(r => r.course_id))).filter(id => !courses.some(c => c.id === id))
+    if (missing.length) {
+      const { data: extra } = await supabase.from('courses').select('id, title, date, time_start, time_end, location, is_active').in('id', missing)
+      courses.push(...(extra ?? []))
+    }
     const recips = courses.length ? await courseRecipients(supabase, courses.map(c => c.id)) : new Map()
     return NextResponse.json({
       reminder: {
@@ -106,6 +135,7 @@ export async function GET(req: NextRequest) {
         }
       }),
       notices: noticesRes.data ?? [],
+      changeRequests: { pending: pendingReqRes.data ?? [], reviewed: reviewedReqRes.data ?? [] },
     })
   } catch (e: any) {
     const msg = e?.message || '讀取失敗'
@@ -123,6 +153,23 @@ export async function POST(req: NextRequest) {
     const { error } = await setNotifyState(supabase, 'reminder_mode', { mode: body.mode })
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
     return NextResponse.json({ ok: true, mode: body.mode })
+  }
+
+  if (body.action === 'reject_request' || body.action === 'approve_request') {
+    const req0 = await pendingRequest(supabase, body.requestId)
+    if ('error' in req0) return NextResponse.json({ error: req0.error }, { status: req0.status })
+    const r = req0.request
+    if (body.action === 'approve_request') {
+      const { error } = await supabase.from('courses')
+        .update({ date: r.new_date, time_start: r.new_time_start, time_end: r.new_time_end }).eq('id', r.course_id)
+      if (error) return NextResponse.json({ error: `課程時間更新失敗：${error.message}` }, { status: 500 })
+    }
+    const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : ''
+    const { data: done } = await supabase.from('course_change_requests')
+      .update({ status: body.action === 'approve_request' ? 'approved' : 'rejected', admin_note: note || null, reviewed_at: new Date().toISOString() })
+      .eq('id', r.id).eq('status', 'pending').select('id')
+    if (!done?.length) return NextResponse.json({ error: '這筆申請已經不是待審狀態（可能講師已撤回）' }, { status: 409 })
+    return NextResponse.json({ ok: true })
   }
 
   if (body.action !== 'send_notice') return NextResponse.json({ error: '未知的操作' }, { status: 400 })
@@ -148,6 +195,15 @@ export async function POST(req: NextRequest) {
       else errors.push(r.error)
     }
     return NextResponse.json({ ok: sent > 0, test: true, sent, errors })
+  }
+
+  // 從講師申請進來的：申請必須還是待審、而且是同一堂課（講師可能剛好撤回了）
+  let requestId: string | null = null
+  if (body.requestId) {
+    const req0 = await pendingRequest(supabase, body.requestId)
+    if ('error' in req0) return NextResponse.json({ error: req0.error }, { status: req0.status })
+    if (req0.request.course_id !== course.id) return NextResponse.json({ error: '申請和選擇的課程不一致' }, { status: 400 })
+    requestId = req0.request.id
   }
 
   const noticeId = typeof body.noticeId === 'string' && /^[0-9a-f-]{36}$/i.test(body.noticeId) ? body.noticeId : null
@@ -176,6 +232,11 @@ export async function POST(req: NextRequest) {
   if (insErr) {
     if (insErr.code === '23505') return NextResponse.json({ error: '這則通知已經發送過了' }, { status: 409 })
     return NextResponse.json({ error: insErr.message }, { status: 500 })
+  }
+  if (requestId) {
+    await supabase.from('course_change_requests')
+      .update({ status: 'approved', notice_id: noticeId, reviewed_at: new Date().toISOString() })
+      .eq('id', requestId).eq('status', 'pending')
   }
 
   // 異動通知比較重要，可以用掉提醒保留的額度

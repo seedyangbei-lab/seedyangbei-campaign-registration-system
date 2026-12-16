@@ -10,7 +10,9 @@ import { AGE_OPTIONS } from '@/components/SuitableAgeSelector'
 import { createInstructorCourse, updateInstructorCourseWithLog } from '@/lib/instructorCoursesApi'
 import { courseScheduleError } from '@/lib/courseFeedback'
 import { hasValidInstructorToken } from '@/lib/instructor-auth'
-import { getMyInstructorProfile } from '@/lib/instructorCoursesApi'
+import { getMyInstructorProfile, getMyChangeRequests } from '@/lib/instructorCoursesApi'
+import TimeChangeRequestPanel, { emptyChangeRequestDraft, needsChangeRequest, changeRequestError, type ChangeRequestDraft } from '@/components/TimeChangeRequestPanel'
+import type { CourseChangeRequest } from '@/lib/courseChangeRequest'
 
 function BackArrowIcon() {
   return (
@@ -63,6 +65,14 @@ function EditCoursePageInner() {
   const [error, setError] = useState('')
   const [allInstructors, setAllInstructors] = useState<{ id: string; name: string }[]>([])
   const [seriesOptions, setSeriesOptions] = useState<SeriesOption[]>([])
+  const [changeDraft, setChangeDraft] = useState<ChangeRequestDraft>(emptyChangeRequestDraft)
+  const [pendingRequest, setPendingRequest] = useState<CourseChangeRequest | null>(null)
+
+  const loadPendingRequest = (id: string) => {
+    getMyChangeRequests()
+      .then(body => { const r = body.requests?.[id]; setPendingRequest(r?.status === 'pending' ? r : null) })
+      .catch(() => setPendingRequest(null))
+  }
 
   useEffect(() => {
     (async () => {
@@ -87,6 +97,7 @@ function EditCoursePageInner() {
         if (course) {
           setCourseRow(course)
           setForm(buildForm(course, mode, instr.id))
+          if (mode === 'edit') loadPendingRequest(course.id)
         }
       }
       setLoading(false)
@@ -109,6 +120,11 @@ function EditCoursePageInner() {
     if (form.suitable_age === '其他' && !form.custom_age.trim()) { setError('請填寫適合年齡的說明'); return }
     const scheduleError = courseScheduleError(form)
     if (scheduleError) { setError(scheduleError); return }
+    const sendChangeRequest = mode === 'edit' && needsChangeRequest(courseRow, form, changeDraft)
+    if (sendChangeRequest) {
+      const crError = changeRequestError(changeDraft)
+      if (crError) { setError(crError); return }
+    }
     setError('')
     setSaving(true)
 
@@ -128,7 +144,9 @@ function EditCoursePageInner() {
 
     try {
       if (mode === 'edit' && courseRow) {
-        await updateInstructorCourseWithLog(courseRow.id, payload)
+        const res = await updateInstructorCourseWithLog(courseRow.id, payload,
+          sendChangeRequest ? { reason: changeDraft.reason.trim(), proof_urls: changeDraft.proofs } : undefined)
+        if (res.changeRequested) alert('已送出時間異動申請。輔導團隊審核通過後，網站上的時間才會更新，並由團隊統一發 LINE 通知給學員。其他修改已儲存。')
       } else {
         await createInstructorCourse({ ...payload, is_active: true })
       }
@@ -163,6 +181,13 @@ function EditCoursePageInner() {
           currentInstructor={instructor ? { id: instructor.id, name: instructor.name } : null}
           seriesOptions={seriesOptions}
         />
+
+        {mode === 'edit' && courseRow && (
+          <div className="mt-4">
+            <TimeChangeRequestPanel course={courseRow} form={form} draft={changeDraft} setDraft={setChangeDraft}
+              pending={pendingRequest} onWithdrawn={() => setPendingRequest(null)} />
+          </div>
+        )}
 
         {error && <p className="text-red-500 text-xs mt-3">{error}</p>}
 

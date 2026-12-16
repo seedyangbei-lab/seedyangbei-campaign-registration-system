@@ -23,8 +23,10 @@ import { courseStartAt, courseEndAt, courseScheduleError } from '@/lib/courseFee
 import { onePerPerson } from '@/lib/attendanceList'
 import {
   createInstructorCourse, updateInstructorCourseWithLog, cancelInstructorRegistration, deleteInstructorRegistration,
-  getMyInstructorProfile, updateMyInstructorProfile, getInstructorCourseRegistrations,
+  getMyInstructorProfile, updateMyInstructorProfile, getInstructorCourseRegistrations, getMyChangeRequests,
 } from '@/lib/instructorCoursesApi'
+import TimeChangeRequestPanel, { emptyChangeRequestDraft, needsChangeRequest, changeRequestError, type ChangeRequestDraft } from '@/components/TimeChangeRequestPanel'
+import type { CourseChangeRequest } from '@/lib/courseChangeRequest'
 
 const ROSTER_PAGE_SIZE = 10
 
@@ -89,6 +91,9 @@ function InstructorPortal() {
   const [form, setForm] = useState<CourseForm>(emptyForm)
   const [saving, setSaving] = useState(false)
   const [allInstructors, setAllInstructors] = useState<{ id: string; name: string }[]>([])
+  const [changeDraft, setChangeDraft] = useState<ChangeRequestDraft>(emptyChangeRequestDraft)
+  // 每堂課最新一筆時間異動申請（待審／核准／退回），課程卡片與編輯彈窗顯示用
+  const [changeRequests, setChangeRequests] = useState<Record<string, CourseChangeRequest>>({})
 
   const [posterEditorCourse, setPosterEditorCourse] = useState<any>(null)
   const [posterInitialImage, setPosterInitialImage] = useState<string | null>(null)
@@ -212,6 +217,7 @@ function InstructorPortal() {
       .order('date', { ascending: false })
     const list = data || []
     setCourses(list)
+    getMyChangeRequests().then(body => setChangeRequests(body.requests || {})).catch(() => setChangeRequests({}))
 
     const ids = list.map((c: any) => c.id)
     if (ids.length) {
@@ -315,6 +321,7 @@ function InstructorPortal() {
   const openEdit = (course: any) => {
     if (isMobileViewport()) { router.push(`/instructor/edit-course?courseId=${course.id}&mode=edit`); return }
     setEditTarget(course)
+    setChangeDraft(emptyChangeRequestDraft)
     const agePreset = AGE_OPTIONS.slice(0, 4).includes(course.suitable_age) ? course.suitable_age : (course.suitable_age ? '其他' : '全年齡')
     setForm({
       title: course.title || '', description: course.description || '', date: course.date || '',
@@ -378,6 +385,11 @@ function InstructorPortal() {
     if (form.suitable_age === '其他' && !form.custom_age.trim()) { alert('請填寫適合年齡的說明'); return }
     const scheduleError = courseScheduleError(form)
     if (scheduleError) { alert(scheduleError); return }
+    const sendChangeRequest = !!editTarget && needsChangeRequest(editTarget, form, changeDraft)
+    if (sendChangeRequest) {
+      const crError = changeRequestError(changeDraft)
+      if (crError) { alert(crError); return }
+    }
     setSaving(true)
 
     const location = form.location === '其他' ? form.custom_location : form.location
@@ -396,7 +408,9 @@ function InstructorPortal() {
 
     try {
       if (editTarget) {
-        await updateInstructorCourseWithLog(editTarget.id, payload)
+        const res = await updateInstructorCourseWithLog(editTarget.id, payload,
+          sendChangeRequest ? { reason: changeDraft.reason.trim(), proof_urls: changeDraft.proofs } : undefined)
+        if (res.changeRequested) setToast('已送出時間異動申請，審核通過後才會更新時間並通知學員')
       } else {
         await createInstructorCourse({ ...payload, is_active: true })
       }
@@ -698,6 +712,7 @@ function InstructorPortal() {
                 reportStatus={reportStatuses[c.id]}
                 onFeedback={courseStartAt(c) <= new Date() ? () => router.push(`/instructor/feedback?courseId=${c.id}`) : undefined}
                 feedbackCount={feedbackCounts[c.id]}
+                changeRequest={changeRequests[c.id]}
               />
             ))}
           </div>
@@ -752,6 +767,12 @@ function InstructorPortal() {
                 currentInstructor={instructor ? { id: instructor.id, name: instructor.name } : null}
                 seriesOptions={buildSeriesOptions(courses)}
               />
+
+              {editTarget && (
+                <TimeChangeRequestPanel course={editTarget} form={form} draft={changeDraft} setDraft={setChangeDraft}
+                  pending={changeRequests[editTarget.id]?.status === 'pending' ? changeRequests[editTarget.id] : null}
+                  onWithdrawn={() => instructor && fetchCourses(instructor.id)} />
+              )}
 
               <div className="flex flex-col gap-3 pt-2">
                 <button type="submit" disabled={saving}

@@ -1,11 +1,14 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { getLineNotifyOverview, setLineReminderMode, sendCourseNotice } from '@/lib/adminApi'
+import { getLineNotifyOverview, setLineReminderMode, sendCourseNotice, reviewCourseChangeRequest } from '@/lib/adminApi'
+import { formatWhen, type CourseChangeRequest } from '@/lib/courseChangeRequest'
 
 // 後台「LINE 通知」：
 // 1. 上課前一天提醒 — 模式開關（關閉／測試／正式）、最近一次排程跑了什麼、近三週每天發送結果
-// 2. 課程臨時異動通知 — 選一堂課、填新時間，從官方帳號推播給該堂課所有報名者
+// 2. 講師時間異動申請 — 講師在中台改已有人報名的課程時間，要附已告知學員的截圖送審；
+//    這裡核准時一併改課程時間、發 LINE 官方通知（統一由後台發，避免訊息不一致、也控制免費額度）
+// 3. 課程臨時異動通知 — 選一堂課、填新時間，從官方帳號推播給該堂課所有報名者
 
 const SITE_URL = 'https://yangbei-campaign.vercel.app'
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六']
@@ -32,6 +35,7 @@ type Overview = {
   quota: number | 'unlimited' | null
   courses: Course[]
   notices: Notice[]
+  changeRequests: { pending: CourseChangeRequest[]; reviewed: CourseChangeRequest[] }
 }
 
 const MODE_OPTIONS: { value: Mode; label: string; desc: string }[] = [
@@ -119,6 +123,10 @@ export default function AdminLinePage() {
   const [sending, setSending] = useState<'' | 'test' | 'real'>('')
   const [sendResult, setSendResult] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string; noLine?: Course['noLine'] } | null>(null)
   const [openNotice, setOpenNotice] = useState<string | null>(null)
+  // 正在從哪一筆講師申請發通知（發送成功時後端會把申請標成核准）
+  const [activeRequest, setActiveRequest] = useState<CourseChangeRequest | null>(null)
+  const [reviewing, setReviewing] = useState<string | null>(null)
+  const [showReviewed, setShowReviewed] = useState(false)
 
   const load = useCallback(() => {
     return getLineNotifyOverview()
@@ -131,6 +139,7 @@ export default function AdminLinePage() {
   const course = useMemo(() => data?.courses.find(c => c.id === courseId) ?? null, [data, courseId])
 
   const pickCourse = (id: string) => {
+    setActiveRequest(null)
     setCourseId(id)
     setSendResult(null)
     setNote('')
@@ -147,6 +156,37 @@ export default function AdminLinePage() {
   }, [course, newDate, newStart, newEnd, note, messageEdited])
 
   const timeChanged = !!course && (newDate !== course.date || newStart !== hhmm(course.time_start) || newEnd !== hhmm(course.time_end))
+
+  const startFromRequest = (r: CourseChangeRequest) => {
+    pickCourse(r.course_id)
+    setActiveRequest(r)
+    setNewDate(r.new_date)
+    setNewStart(hhmm(r.new_time_start))
+    setNewEnd(hhmm(r.new_time_end))
+    setSyncCourse(true)
+    setTimeout(() => document.getElementById('course-notice')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)
+  }
+
+  const review = async (r: CourseChangeRequest, decision: 'approve' | 'reject') => {
+    let note: string | undefined
+    if (decision === 'reject') {
+      const input = prompt('退回原因（講師會在中台看到，可留空）：', '')
+      if (input === null) return
+      note = input
+    } else if (!confirm(`只核准、不發 LINE 通知？\n課程時間會直接改成 ${formatWhen(r.new_date, r.new_time_start, r.new_time_end)}，報名的居民不會收到官方訊息。`)) {
+      return
+    }
+    setReviewing(r.id)
+    try {
+      await reviewCourseChangeRequest(r.id, decision, note)
+      if (activeRequest?.id === r.id) setActiveRequest(null)
+      await load()
+    } catch (e: any) {
+      alert('操作失敗：' + (e?.message || '請稍後再試'))
+    } finally {
+      setReviewing(null)
+    }
+  }
 
   const changeMode = async (mode: Mode) => {
     if (!data || mode === data.reminder.mode) return
@@ -167,7 +207,7 @@ export default function AdminLinePage() {
     if (!course || !message.trim()) return
     if (!test) {
       if (newStart && newEnd && newEnd <= newStart) { alert('結束時間要晚於開始時間'); return }
-      const willSync = syncCourse && timeChanged
+      const willSync = (syncCourse || !!activeRequest) && timeChanged
       const confirmText = [
         `確定要發送異動通知給「${course.title}」的 ${course.lineCount} 位報名者嗎？`,
         willSync ? `\n同時會把課程時間改成 ${md(newDate)} ${timeRange(newStart, newEnd)}。` : '',
@@ -183,7 +223,8 @@ export default function AdminLinePage() {
         message,
         test,
         noticeId: test ? undefined : crypto.randomUUID(),
-        updateCourse: !test && syncCourse && timeChanged
+        requestId: !test && activeRequest ? activeRequest.id : undefined,
+        updateCourse: !test && (syncCourse || !!activeRequest) && timeChanged
           ? { date: newDate, time_start: `${newStart}:00`, time_end: newEnd ? `${newEnd}:00` : null }
           : undefined,
       })
@@ -197,10 +238,11 @@ export default function AdminLinePage() {
         const missed = res.skipped_not_friend + res.skipped_quota + res.failed + (res.noLine?.length || 0)
         setSendResult({
           tone: missed ? 'warn' : 'ok',
-          text: `${res.courseUpdated ? '課程時間已更新；' : ''}${parts.join('、')}。${missed ? '沒收到的人請另外以電話或社群通知。' : ''}`,
+          text: `${activeRequest ? '講師申請已核准；' : ''}${res.courseUpdated ? '課程時間已更新；' : ''}${parts.join('、')}。${missed ? '沒收到的人請另外以電話或社群通知。' : ''}`,
           noLine: res.noLine,
         })
         setMessageEdited(false)
+        setActiveRequest(null)
         await load()
       }
     } catch (e: any) {
@@ -307,8 +349,86 @@ export default function AdminLinePage() {
         </div>
       </section>
 
+      {/* ── 講師時間異動申請 ── */}
+      <section className={`bg-white border rounded-xl p-5 flex flex-col gap-4 ${data.changeRequests.pending.length ? 'border-orange-300' : 'border-stone-200'}`}>
+        <div>
+          <h3 className="text-stone-800 font-bold text-lg flex items-center gap-2">
+            講師時間異動申請
+            {data.changeRequests.pending.length > 0 && (
+              <span className="text-xs font-bold bg-orange-500 text-white rounded-full px-2 py-0.5">{data.changeRequests.pending.length} 筆待審</span>
+            )}
+          </h3>
+          <p className="text-stone-400 text-sm mt-0.5">已有人報名的課程，講師在中台改時間要附上已告知學員的截圖送審。核准並發送後，網站上的時間才會更新。</p>
+        </div>
+
+        {data.changeRequests.pending.length === 0 ? (
+          <p className="text-sm text-stone-400">目前沒有待審的申請。</p>
+        ) : (
+          <ul className="flex flex-col gap-3">
+            {data.changeRequests.pending.map(r => {
+              const c = data.courses.find(x => x.id === r.course_id)
+              return (
+                <li key={r.id} className={`rounded-lg border p-4 flex flex-col gap-3 ${activeRequest?.id === r.id ? 'border-orange-400 bg-orange-50/50' : 'border-stone-200'}`}>
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1">
+                    <div>
+                      <p className="font-bold text-stone-800">{c?.title || '（課程已刪除）'}</p>
+                      <p className="text-xs text-stone-500 mt-0.5">講師：{r.instructor_name || '—'}・送出 {fmtDateTime(r.created_at)}{c ? `・LINE ${c.lineCount} 人${c.noLine.length ? `、無 LINE ${c.noLine.length} 人` : ''}` : ''}</p>
+                    </div>
+                  </div>
+                  <div className="text-sm text-stone-700">
+                    <span className="text-stone-500">{formatWhen(r.old_date, r.old_time_start, r.old_time_end)}</span>
+                    <span className="mx-2 text-orange-500">→</span>
+                    <strong className="text-orange-700">{formatWhen(r.new_date, r.new_time_start, r.new_time_end)}</strong>
+                  </div>
+                  <p className="text-sm text-stone-600 whitespace-pre-wrap"><span className="text-stone-400">原因：</span>{r.reason}</p>
+                  <div>
+                    <p className="text-xs text-stone-400 mb-1.5">已告知學員的截圖（點開看大圖）</p>
+                    <div className="flex flex-wrap gap-2">
+                      {r.proof_urls.map(u => (
+                        <a key={u} href={u} target="_blank" rel="noreferrer" className="block w-20 h-20 rounded-lg overflow-hidden border border-stone-200 bg-stone-50">
+                          <img src={u} alt="告知截圖" className="w-full h-full object-cover" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2 justify-end">
+                    <button onClick={() => review(r, 'reject')} disabled={reviewing === r.id}
+                      className="h-9 px-3 rounded-lg border border-stone-300 text-stone-600 text-sm hover:bg-stone-50 disabled:opacity-50">退回</button>
+                    <button onClick={() => review(r, 'approve')} disabled={reviewing === r.id}
+                      className="h-9 px-3 rounded-lg border border-stone-300 text-stone-600 text-sm hover:bg-stone-50 disabled:opacity-50">只核准，不發通知</button>
+                    <button onClick={() => startFromRequest(r)} disabled={!c}
+                      className="h-9 px-4 rounded-lg bg-green-600 hover:bg-green-700 disabled:bg-stone-300 text-white text-sm font-medium">核准並發送 LINE 通知</button>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+
+        {data.changeRequests.reviewed.length > 0 && (
+          <div>
+            <button onClick={() => setShowReviewed(v => !v)} className="text-xs text-stone-500 hover:underline">
+              {showReviewed ? '收起' : '查看'}最近審核紀錄（{data.changeRequests.reviewed.length}）
+            </button>
+            {showReviewed && (
+              <ul className="mt-2 divide-y divide-stone-100 text-xs text-stone-600">
+                {data.changeRequests.reviewed.map(r => (
+                  <li key={r.id} className="py-2 flex flex-wrap gap-x-3 gap-y-1">
+                    <span className={r.status === 'approved' ? 'text-green-700 font-medium' : 'text-red-600 font-medium'}>{r.status === 'approved' ? '已核准' : '已退回'}</span>
+                    <span>{r.instructor_name || '—'}</span>
+                    <span>{formatWhen(r.old_date, r.old_time_start, r.old_time_end)} → {formatWhen(r.new_date, r.new_time_start, r.new_time_end)}</span>
+                    {r.admin_note && <span className="text-stone-400">備註：{r.admin_note}</span>}
+                    {r.reviewed_at && <span className="text-stone-400">{fmtDateTime(r.reviewed_at)}</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* ── 課程臨時異動通知 ── */}
-      <section className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col gap-4">
+      <section id="course-notice" className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col gap-4">
         <div>
           <h3 className="text-stone-800 font-bold text-lg">課程臨時異動通知</h3>
           <p className="text-stone-400 text-sm mt-0.5">選擇課程並填寫新的時間，訊息會發給這堂課所有仍有效的報名者（現場報名不含）。不受上面提醒模式影響。</p>
@@ -329,6 +449,12 @@ export default function AdminLinePage() {
 
         {course && (
           <>
+            {activeRequest && activeRequest.course_id === course.id && (
+              <div className="rounded-lg border border-orange-300 bg-orange-50 text-orange-800 text-sm p-3 flex flex-col sm:flex-row sm:items-center gap-2">
+                <span className="flex-1">正在處理 <strong>{activeRequest.instructor_name || '講師'}</strong> 的時間異動申請（原因：{activeRequest.reason}）。發送後，申請會標記為核准，課程時間也會一起更新。</span>
+                <button onClick={() => setActiveRequest(null)} className="text-xs underline shrink-0">不從申請發送</button>
+              </div>
+            )}
             <div className="rounded-lg bg-stone-50 border border-stone-200 p-3 text-sm text-stone-600">
               目前：{md(course.date)} {timeRange(course.time_start, course.time_end)}{course.location ? `　地點：${course.location}` : ''}
             </div>
@@ -357,7 +483,7 @@ export default function AdminLinePage() {
                 className="px-3 py-2 rounded-lg border border-stone-200 text-sm focus:outline-none focus:ring-1 focus:ring-orange-300" />
             </label>
 
-            {timeChanged && (
+            {timeChanged && !activeRequest && (
               <label className="flex items-start gap-2 text-sm text-stone-700">
                 <input type="checkbox" checked={syncCourse} onChange={e => setSyncCourse(e.target.checked)} className="mt-0.5 accent-orange-500" />
                 <span>發送時同步把課程時間改成新的時間<span className="block text-xs text-stone-400">建議勾選：網站顯示、前一天提醒才會用新時間。</span></span>

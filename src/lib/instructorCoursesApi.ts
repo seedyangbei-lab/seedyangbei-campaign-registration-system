@@ -25,8 +25,20 @@ export function updateInstructorCourse(id: string, payload: Record<string, any>)
 }
 
 // 更新課程並順便寫一筆課程異動紀錄（course_edit_logs），對應原本編輯課程表單那個 update
-export function updateInstructorCourseWithLog(id: string, data: Record<string, any>) {
-  return instructorFetch(`/api/instructor/courses/${id}`, { method: 'PATCH', body: JSON.stringify({ logChange: true, data }) })
+// 已有人報名的課程改時間時要帶 changeRequest（異動原因＋已告知學員的截圖），時間會變成待後台審核，回傳 changeRequested: true
+export function updateInstructorCourseWithLog(
+  id: string, data: Record<string, any>, changeRequest?: { reason: string; proof_urls: string[] },
+): Promise<{ ok: boolean; changeRequested?: boolean }> {
+  return instructorFetch(`/api/instructor/courses/${id}`, { method: 'PATCH', body: JSON.stringify({ logChange: true, data, changeRequest }) })
+}
+
+// 自己課程的時間異動申請（每堂課最新一筆），key 是課程 id
+export function getMyChangeRequests() {
+  return instructorFetch('/api/instructor/change-requests')
+}
+
+export function withdrawChangeRequest(id: string) {
+  return instructorFetch('/api/instructor/change-requests', { method: 'POST', body: JSON.stringify({ action: 'withdraw', id }) })
 }
 
 export function cancelInstructorRegistration(id: string) {

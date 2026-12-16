@@ -100,8 +100,15 @@ export function setLineReminderMode(mode: 'off' | 'test' | 'live') {
 }
 
 export function sendCourseNotice(payload: {
-  noticeId?: string; courseId: string; message: string; test?: boolean
+  noticeId?: string; courseId: string; message: string; test?: boolean; requestId?: string
   updateCourse?: { date: string; time_start: string; time_end: string | null }
 }) {
   return adminFetch('/api/admin/line-notify', { method: 'POST', body: JSON.stringify({ action: 'send_notice', ...payload }) })
+}
+
+export function reviewCourseChangeRequest(requestId: string, decision: 'approve' | 'reject', note?: string) {
+  return adminFetch('/api/admin/line-notify', {
+    method: 'POST',
+    body: JSON.stringify({ action: decision === 'approve' ? 'approve_request' : 'reject_request', requestId, note }),
+  })
 }

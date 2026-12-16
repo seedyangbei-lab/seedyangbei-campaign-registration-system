@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { formatWhen, type CourseChangeRequest } from '@/lib/courseChangeRequest'
 
 /* ---------- Icons（inline SVG，禁止 emoji） ---------- */
 
@@ -284,13 +285,17 @@ type InstructorCourseCardProps = {
   // 開課中的課一開始就把「製作海報」換成「學員回饋」（講師通常在課程尾聲帶大家填問卷）
   onFeedback?: () => void
   feedbackCount?: { responded: number; attended: number }
+  changeRequest?: CourseChangeRequest
 }
 
 export function InstructorCourseCard({
   title, date, timeStart, timeEnd, location, ended, started = false,
   registered = 0, maxSeats = 0, onEdit, onRoster, onPoster, onAttendance, onCopy, onReport, reportStatus,
-  onFeedback, feedbackCount,
+  onFeedback, feedbackCount, changeRequest,
 }: InstructorCourseCardProps) {
+  // 時間異動申請：待審一直顯示；核准／退回只在審核後 14 天內顯示，讓講師知道結果
+  const crRecent = changeRequest && (changeRequest.status === 'pending'
+    || (changeRequest.reviewed_at && Date.now() - new Date(changeRequest.reviewed_at).getTime() < 14 * 86400000))
   const percent = maxSeats > 0 ? Math.round((registered / maxSeats) * 100) : 0
   const feedbackButton = (className: string) => (
     <button onClick={onFeedback} className={`flex-1 flex items-center justify-center gap-1.5 text-xs font-medium py-2 rounded-md transition-colors whitespace-nowrap ${className}`}>
@@ -324,6 +329,16 @@ export function InstructorCourseCard({
           <PinIcon className="text-orange-500 shrink-0" />
           <span>{location}</span>
         </div>
+        {crRecent && changeRequest && (
+          <div className={`mt-1 rounded-lg px-3 py-2 text-xs leading-relaxed ${
+            changeRequest.status === 'pending' ? 'bg-amber-50 text-amber-800 border border-amber-200'
+              : changeRequest.status === 'approved' ? 'bg-green-50 text-green-800 border border-green-200'
+              : 'bg-red-50 text-red-700 border border-red-200'}`}>
+            {changeRequest.status === 'pending' && <>時間異動審核中：申請改為 {formatWhen(changeRequest.new_date, changeRequest.new_time_start, changeRequest.new_time_end)}</>}
+            {changeRequest.status === 'approved' && <>時間異動已核准，團隊已通知學員</>}
+            {changeRequest.status === 'rejected' && <>時間異動申請未通過，維持原時間{changeRequest.admin_note ? `：${changeRequest.admin_note}` : ''}</>}
+          </div>
+        )}
       </div>
 
       {!ended && (

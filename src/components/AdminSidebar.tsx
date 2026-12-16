@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
 import { useBodyScrollLock } from '@/lib/useBodyScrollLock'
 import { createClient } from '@/lib/supabase'
+import { adminFetch } from '@/lib/adminApi'
 import { SYSTEM_ISSUE_STEPS, getAnomalySeverity } from '@/components/AdminHealthUI'
 
 type IconFn = (size: number) => React.ReactElement
@@ -134,6 +135,19 @@ export default function AdminSidebar() {
     return () => clearInterval(t)
   }, [pathname])
 
+  // LINE 通知：待審的講師時間異動申請數量（橘色角標）
+  const [changeRequestCount, setChangeRequestCount] = useState(0)
+  useEffect(() => {
+    const f = () => adminFetch('/api/admin/line-notify?pendingCount=1').then(b => setChangeRequestCount(b.pending || 0)).catch(() => {})
+    f()
+    const t = setInterval(f, 60000)
+    return () => clearInterval(t)
+  }, [pathname])
+  const lineBadge = changeRequestCount > 0 ? (
+    <span className="min-w-[20px] h-5 px-1 flex items-center justify-center rounded-full bg-orange-500 text-white text-[11px] font-bold leading-none"
+      title="講師時間異動申請待審">{changeRequestCount}</span>
+  ) : null
+
   const healthBadge = healthCriticalCount > 0 ? (
     <span className="min-w-[20px] h-5 px-1 flex items-center justify-center rounded-full bg-red-500 text-white text-[11px] font-bold leading-none">
       {healthCriticalCount > 99 ? '99+' : healthCriticalCount}
@@ -173,6 +187,7 @@ export default function AdminSidebar() {
                 <span className={isActive(item.href) ? 'text-orange-500' : 'text-stone-400'}>{item.icon(20)}</span>
                 <span className="flex-1">{item.label}</span>
                 {item.href === '/admin/health' && healthBadge}
+                {item.href === '/admin/line' && lineBadge}
               </Link>
             </li>
           ))}
@@ -220,6 +235,7 @@ export default function AdminSidebar() {
                   <span className={isActive(item.href) ? 'text-orange-500' : 'text-stone-400'}>{item.icon(18)}</span>
                   <span className="flex-1">{item.label}</span>
                   {item.href === '/admin/health' && healthBadge}
+                {item.href === '/admin/line' && lineBadge}
                 </Link>
               </li>
             ))}
