@@ -90,3 +90,18 @@ export function mergeUnboundMember(userId: string, targetLineMemberId: string) {
 export function deleteUnboundMember(userId: string) {
   return adminFetch(`/api/admin/members/${userId}`, { method: 'DELETE' })
 }
+
+export function getLineNotifyOverview() {
+  return adminFetch('/api/admin/line-notify')
+}
+
+export function setLineReminderMode(mode: 'off' | 'test' | 'live') {
+  return adminFetch('/api/admin/line-notify', { method: 'POST', body: JSON.stringify({ action: 'set_mode', mode }) })
+}
+
+export function sendCourseNotice(payload: {
+  noticeId?: string; courseId: string; message: string; test?: boolean
+  updateCourse?: { date: string; time_start: string; time_end: string | null }
+}) {
+  return adminFetch('/api/admin/line-notify', { method: 'POST', body: JSON.stringify({ action: 'send_notice', ...payload }) })
+}
